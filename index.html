@@ -11,6 +11,9 @@
     button { border: 0; border-radius: 12px; padding: 15px 18px; font-weight: bold; font-size: 1rem; background: #126782; color: white; margin: 5px 3px; }
     button:disabled { opacity: .4; }
     #stop { background: #ba3329; }
+    #resume { background: #956000; }
+    .segment { padding: 12px; margin: 12px 0; border: 1px solid #d2dfe4; border-radius: 10px; }
+    .warning { padding: 10px; background: #fff3d6; border-radius: 8px; }
     #time { font-size: 2.5rem; font-weight: 800; text-align: center; margin: 16px; }
     #state { font-weight: bold; padding: 12px; background: #e9f5f9; border-radius: 10px; }
     label { display: block; margin: 15px 0; }
@@ -34,215 +37,200 @@
     <p id="wake-status" role="status" aria-live="polite">画面点灯維持：未開始</p>
     <div>
       <button id="start" disabled>録音開始</button>
+      <button id="resume" disabled>録音を再開</button>
       <button id="stop" disabled>録音終了</button>
       <button id="discard" disabled>データ破棄</button>
     </div>
 
     <p><small>録音中は画面点灯維持を試みます。手動ロックや別アプリへの切り替えでは解除される場合があります。端末をロック、別アプリに切り替え、戻ったら終了してください。ロック直前・直後に時刻や合言葉を声に出すと欠落を確認しやすくなります。</small></p>
 
-    <h2>録音結果</h2>
+    <p class="warning"><small>着信自体は検知できません。マイクの中断・終了、録音停止を検知した場合に警告します。通話後に「録音を再開」を押してください。中断中の音声は復元できません。</small></p>
+
+    <h2>録音結果（区間ごと）</h2>
     <div id="summary">未録音</div>
-    <audio id="player" controls></audio>
-    <p><small>録音はブラウザ内の一時データとして保持します。サーバー送信・端末ファイル保存は行いません。再生後は「データ破棄」を押してください。OS内部の一時領域までの完全消去は保証できません。</small></p>
+    <div id="segments"></div>
+    <p><small>録音はブラウザ内の一時データとして保持します。サーバー送信・端末ファイル保存は行いません。各録音区間を再生して確認後、「データ破棄」を押してください。OS内部の一時領域までの完全消去は保証できません。</small></p>
 
     <h2>イベントログ</h2>
     <pre id="log" aria-live="polite"></pre>
   </main>
 
   <script>
-    (() => {
+      (() => {
       'use strict';
-
-      // 録音状態と一時データ
+      // 既存の画面要素を参照する共通関数
       const $ = id => document.getElementById(id);
-      let stream = null;
-      let recorder = null;
-      let chunks = [];
-      let startedAt = 0;
-      let timer = null;
-      let audioUrl = null;
-      let wakeLock = null;
-      let recordingActive = false;
-      const events = [];
-
-      function log(message) {
-        const time = new Date().toLocaleTimeString('ja-JP', { hour12: false });
-        events.push(`${time} ${message}`);
-        $('log').textContent = events.slice(-100).join('\n');
+      // 録音用のWeb APIオブジェクト
+      let stream = null, recorder = null, track = null, wakeLock = null;
+      // 面談全体の状態。interrupted中はユーザー操作で再開できる
+      let sessionActive = false, phase = 'idle', starting = false, finishing = false;
+      // 中断前・再開後の録音データは区間ごとに保持する
+      let current = null, segments = [], totalMs = 0, segmentStartedAt = 0, timer = null;
+      const log = message => { const line = new Date().toLocaleTimeString('ja-JP') + ' ' + message; $('log').textContent += line + '\n'; $('log').scrollTop = $('log').scrollHeight; };
+      const status = message => { $('state').textContent = message; refreshButtons(); };
+      // 状態に応じて開始・再開・終了ボタンを切り替える
+      function refreshButtons() {
+        $('start').disabled = !$('consent').checked || sessionActive || starting || finishing;
+        $('resume').disabled = !sessionActive || phase !== 'interrupted' || starting || finishing;
+        $('stop').disabled = !sessionActive || starting || finishing;
+        $('discard').disabled = sessionActive || starting || finishing || segments.length === 0;
       }
-
-      function setStatus(message) {
-        $('state').textContent = message;
+      function clock() {
+        const ms = totalMs + (phase === 'recording' ? Date.now() - segmentStartedAt : 0);
+        const sec = Math.floor(ms / 1000);
+        $('time').textContent = String(Math.floor(sec / 60)).padStart(2,'0') + ':' + String(sec % 60).padStart(2,'0');
       }
-
-      function updateTimer() {
-        if (!startedAt) return;
-        const seconds = Math.floor((Date.now() - startedAt) / 1000);
-        const minutes = String(Math.floor(seconds / 60)).padStart(2, '0');
-        const remainder = String(seconds % 60).padStart(2, '0');
-        $('time').textContent = `${minutes}:${remainder}`;
-      }
-
-      // 画面の自動消灯を抑制する。端末やブラウザによって拒否・解除される場合がある。
+      // 元のWake Lock機能。画面が表示中のときだけ取得する
       async function requestWakeLock() {
-        if (!recordingActive || document.hidden) return;
-        if (!('wakeLock' in navigator)) {
-          $('wake-status').textContent = '画面点灯維持：このブラウザでは非対応';
-          log('Screen Wake Lock API非対応');
-          return;
-        }
-        if (wakeLock && !wakeLock.released) return;
+        if (!sessionActive || document.hidden || wakeLock) return;
+        if (!('wakeLock' in navigator)) { $('wake-status').textContent = '画面点灯維持：非対応'; return; }
         try {
           const lock = await navigator.wakeLock.request('screen');
-          if (!recordingActive) {
-            await lock.release();
-            return;
-          }
+          if (!sessionActive) { await lock.release(); return; }
           wakeLock = lock;
-          $('wake-status').textContent = '画面点灯維持：有効';
-          log('Wake Lock取得');
+          $('wake-status').textContent = '画面点灯維持：有効'; log('Wake Lock取得');
           lock.addEventListener('release', () => {
             if (wakeLock === lock) wakeLock = null;
-            $('wake-status').textContent = '画面点灯維持：解除済み';
-            log('Wake Lock解除（OS・画面状態による解除を含む）');
+            $('wake-status').textContent = '画面点灯維持：解除'; log('Wake Lock解除');
           });
-        } catch (error) {
-          $('wake-status').textContent = '画面点灯維持：取得できませんでした';
-          log('Wake Lock取得失敗: ' + error.name + ' ' + error.message);
+        } catch(e) { $('wake-status').textContent = '画面点灯維持：取得失敗'; log('Wake Lock取得失敗: ' + e.message); }
+      }
+      async function releaseWakeLock() {
+        const lock = wakeLock; wakeLock = null;
+        if (lock) { try { await lock.release(); } catch(e) { log('Wake Lock解除失敗: ' + e.message); } }
+        $('wake-status').textContent = '画面点灯維持：終了';
+      }
+      function releaseMic() {
+        if (stream) stream.getTracks().forEach(t => t.stop());
+        stream = null; track = null;
+      }
+      function chooseMime() {
+        const options = ['audio/webm;codecs=opus','audio/mp4','audio/webm',''];
+        return options.find(type => !type || MediaRecorder.isTypeSupported(type));
+      }
+      // 録音区間を個別の再生プレーヤーとして表示する
+      function showSegments() {
+        $('segments').replaceChildren();
+        segments.forEach((s, index) => {
+          const box = document.createElement('div'); box.className = 'segment';
+          const heading = document.createElement('div');
+          heading.textContent = `区間${index + 1}：${(s.blob.size / 1048576).toFixed(2)} MB / ${s.blob.type || '形式不明'} / ${s.reason}`;
+          const player = document.createElement('audio'); player.controls = true; player.src = s.url;
+          box.append(heading, player); $('segments').append(box);
+        });
+        $('summary').textContent = `${segments.length}区間の録音データを保持しています。`;
+        refreshButtons();
+      }
+      function finalizeSegment(reason) {
+        if (!current || current.finalized) return;
+        current.finalized = true;
+        const blob = new Blob(current.chunks, {type: current.mime || ''});
+        if (blob.size) {
+          const item = {blob, url: URL.createObjectURL(blob), reason};
+          segments.push(item); showSegments();
+          log(`区間${segments.length}確定: ${blob.size} bytes / ${reason}`);
+        } else log('録音区間にデータがありません: ' + reason);
+        current = null;
+      }
+      // mute/ended/errorを検知したら現在の区間を終了する
+      function stopCurrent(reason) {
+        if (phase === 'recording') { totalMs += Date.now() - segmentStartedAt; clock(); }
+        phase = 'interrupted';
+        const old = recorder;
+        if (current) current.reason = reason;
+        if (old && old.state !== 'inactive') {
+          try { old.stop(); } catch(e) { log('録音停止エラー: ' + e.message); }
         }
+        // stopイベントが来るまでは現在区間の確定を待つ。
+        releaseMic();
+        if (sessionActive) status('⚠️ 録音中断：復帰後「録音を再開」を押してください');
+        log('録音中断: ' + reason);
       }
-
-      function releaseWakeLock() {
-        const lock = wakeLock;
-        wakeLock = null;
-        if (lock && !lock.released) lock.release().catch(() => {});
-        $('wake-status').textContent = '画面点灯維持：未開始';
+      function handleInterruption(reason, owner) {
+        if (owner !== recorder || !sessionActive || phase !== 'recording') return;
+        stopCurrent(reason);
       }
-
-      function releaseMicrophone() {
-        recordingActive = false;
-        releaseWakeLock();
-        if (timer) clearInterval(timer);
-        timer = null;
-        if (stream) stream.getTracks().forEach(track => track.stop());
-        stream = null;
-        recorder = null;
-      }
-
-      function discardData() {
-        releaseMicrophone();
-        chunks = [];
-        if (audioUrl) URL.revokeObjectURL(audioUrl);
-        audioUrl = null;
-        $('player').removeAttribute('src');
-        $('player').load();
-        $('summary').textContent = 'データ破棄済み';
-        $('discard').disabled = true;
-        $('stop').disabled = true;
-        $('start').disabled = !$('consent').checked;
-        startedAt = 0;
-        $('time').textContent = '00:00';
-        setStatus('待機中');
-        log('録音データを破棄');
-      }
-
-      $('consent').addEventListener('change', () => {
-        $('start').disabled = !$('consent').checked || !!recorder;
-      });
-
-      $('start').addEventListener('click', async () => {
-        if (recorder) return;
-        discardData();
-        $('start').disabled = true;
-
+      // 初回録音と再開録音で共通の処理。マイクを再取得する
+      async function beginSegment() {
+        if (starting || finishing) return;
+        starting = true; refreshButtons();
         try {
-          // HTTPS環境でマイク使用許可を取得
-          if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
-            throw new Error('録音APIが利用できません。HTTPSで開いてください。');
-          }
-          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-
-          // ロック・アプリ切り替え時のマイク中断を監視
-          stream.getAudioTracks().forEach(track => {
-            track.addEventListener('mute', () => log('警告: マイクトラック mute'));
-            track.addEventListener('unmute', () => log('マイクトラック unmute'));
-            track.addEventListener('ended', () => {
-              log('警告: マイクトラック ended');
-              setStatus('マイク入力終了（録音欠落の可能性）');
-            });
+          if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) throw new Error('録音APIに対応していません');
+          // 旧レコーダーのstop/dataavailableが完了していないときは新規開始しない。
+          if (current && !current.finalized) throw new Error('前の録音区間の確定待ちです。少し待って再試行してください');
+          releaseMic();
+          const newStream = await navigator.mediaDevices.getUserMedia({audio:true});
+          if (!sessionActive) { newStream.getTracks().forEach(t=>t.stop()); return; }
+          const newTrack = newStream.getAudioTracks()[0];
+          const mime = chooseMime();
+          const newRecorder = new MediaRecorder(newStream, mime ? {mimeType:mime} : undefined);
+          stream = newStream; track = newTrack; recorder = newRecorder;
+          const data = {chunks:[], mime:newRecorder.mimeType || mime || '', reason:'正常終了', finalized:false};
+          current = data;
+          newRecorder.addEventListener('dataavailable', e => { if (e.data && e.data.size) data.chunks.push(e.data); });
+          newRecorder.addEventListener('error', e => { log('MediaRecorderエラー: ' + (e.error?.message || '不明')); handleInterruption('録音エラー', newRecorder); });
+          newRecorder.addEventListener('stop', () => {
+            finalizeSegment(data.reason);
+            if (sessionActive && phase === 'recording' && recorder === newRecorder) {
+              totalMs += Date.now() - segmentStartedAt; phase = 'interrupted';
+              releaseMic(); status('⚠️ 録音が停止しました。再開操作が必要です');
+            }
+            if (!sessionActive) { phase = 'idle'; status('録音終了・再生確認可能'); }
+            log('MediaRecorder停止イベント');
           });
-
-          // ブラウザが対応する録音形式を選択
-          const types = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'];
-          const mimeType = types.find(type => MediaRecorder.isTypeSupported(type));
-          recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
-          log('録音形式: ' + recorder.mimeType);
-
-          recorder.addEventListener('dataavailable', event => {
-            if (event.data && event.data.size) chunks.push(event.data);
-            log('録音データ受信: ' + (event.data?.size || 0) + ' bytes');
-          });
-
-          recorder.addEventListener('error', event => {
-            log('録音エラー: ' + (event.error?.message || 'unknown'));
-            setStatus('録音エラー');
-          });
-
-          recorder.addEventListener('stop', () => {
-            const type = recorder?.mimeType || mimeType || 'audio/mp4';
-            const blob = new Blob(chunks, { type });
-            audioUrl = URL.createObjectURL(blob);
-            $('player').src = audioUrl;
-            $('summary').textContent = `録音データ: ${(blob.size / 1024 / 1024).toFixed(2)} MB / ${type}。再生してロック中の音声を確認してください。`;
-            log('録音停止、合計 ' + blob.size + ' bytes');
-            releaseMicrophone();
-            $('start').disabled = !$('consent').checked;
-            $('stop').disabled = true;
-            $('discard').disabled = false;
-            setStatus('録音終了・再生確認可能');
-          });
-
-          // 約1秒ごとにデータ通知を要求（間隔は保証されない）
-          recorder.start(1000);
-          recordingActive = true;
+          newTrack.addEventListener('mute', () => handleInterruption('マイク入力ミュート', newRecorder));
+          newTrack.addEventListener('unmute', () => log('マイク入力復旧通知（録音再開は別途必要）'));
+          newTrack.addEventListener('ended', () => handleInterruption('マイク入力終了', newRecorder));
+          newRecorder.start(1000);
+          phase = 'recording'; segmentStartedAt = Date.now();
+          status('🔴 録音中'); log('録音区間開始 / ' + (newRecorder.mimeType || '自動形式'));
           requestWakeLock();
-          startedAt = Date.now();
-          timer = setInterval(updateTimer, 500);
-          $('stop').disabled = false;
-          $('discard').disabled = true;
-          setStatus('🔴 録音中');
-          log('録音開始');
-        } catch (error) {
-          log('開始失敗: ' + error.name + ' ' + error.message);
-          setStatus('録音開始できません: ' + error.message);
-          releaseMicrophone();
-          $('start').disabled = !$('consent').checked;
-        }
+        } catch(e) {
+          log('録音開始・再開失敗: ' + e.name + ' ' + e.message);
+          if (sessionActive) { phase = 'interrupted'; status('⚠️ 再開失敗：' + e.message); }
+          releaseMic();
+        } finally { starting = false; refreshButtons(); }
+      }
+      $('consent').addEventListener('change', refreshButtons);
+      $('start').addEventListener('click', async () => {
+        if (sessionActive || !$('consent').checked) return;
+        segments.forEach(s=>URL.revokeObjectURL(s.url)); segments=[]; showSegments();
+        sessionActive = true; phase = 'interrupted'; totalMs = 0; clock();
+        if (!timer) timer = setInterval(clock, 500);
+        await beginSegment();
+        if (phase !== 'recording' && segments.length === 0) { /* 再試行または終了を選択可能 */ }
       });
-
+      $('resume').addEventListener('click', beginSegment);
       $('stop').addEventListener('click', () => {
-        if (recorder && recorder.state !== 'inactive') {
-          setStatus('録音終了処理中');
-          recordingActive = false;
-          releaseWakeLock();
-          recorder.stop();
-        }
+        if (!sessionActive || starting) return;
+        finishing = true;
+        if (phase === 'recording') { totalMs += Date.now() - segmentStartedAt; phase = 'interrupted'; }
+        sessionActive = false;
+        if (current) current.reason = '録音終了';
+        if (recorder && recorder.state !== 'inactive') recorder.stop();
+        releaseMic(); releaseWakeLock();
+        if (timer) { clearInterval(timer); timer = null; } clock();
+        finishing = false; status('録音終了・データ確定中');
+        if (!current) status('録音終了・再生確認可能');
       });
-      $('discard').addEventListener('click', discardData);
-
-      // 画面ロック・他アプリへの切り替えを観察
+      $('discard').addEventListener('click', () => {
+        segments.forEach(s=>URL.revokeObjectURL(s.url)); segments=[];
+        $('segments').replaceChildren(); $('summary').textContent = '未録音'; totalMs=0; clock();
+        status('データを破棄しました'); log('録音データ破棄');
+      });
+      // 通話後などにページへ戻った際、マイクと録音の状態を確認する
       document.addEventListener('visibilitychange', () => {
-        log('ページ ' + (document.hidden ? '非表示（ロック/切替の可能性）' : '表示'));
-        if (!document.hidden && recorder) {
-          if (recordingActive) requestWakeLock();
-          const trackState = stream?.getAudioTracks()[0]?.readyState || '不明';
-          log('復帰時の録音状態: ' + recorder.state + ' / track: ' + trackState);
+        log('ページ: ' + (document.hidden ? '非表示' : '表示'));
+        if (!document.hidden && sessionActive) {
+          requestWakeLock();
+          if (phase === 'recording' && (recorder?.state !== 'recording' || track?.readyState !== 'live' || track?.muted)) {
+            handleInterruption('画面復帰時に録音・マイク異常を検知', recorder);
+          } else if (phase === 'interrupted') status('⚠️ 録音中断中：再開ボタンを押してください');
         }
       });
-      window.addEventListener('pagehide', () => log('pagehide（ページ離脱）'));
-      window.addEventListener('pageshow', () => log('pageshow（ページ復帰）'));
-      log('準備完了。HTTPSで開いてください。');
-    })();
+      window.addEventListener('pagehide', () => log('ページ離脱：未保存データは失われる可能性があります'));
+      log('準備完了。HTTPS（GitHub Pagesなど）で開いてください。');
+      })();
   </script>
 </body>
 </html>
